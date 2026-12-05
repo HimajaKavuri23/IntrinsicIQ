@@ -4,3 +4,15 @@ __pycache__/
 .env
 .DS_Store
 .env
+
+.venv/
+.DS_Store
+__pycache__/
+.ipynb_checkpoints/
+.env
+
+.venv/
+.DS_Store
+__pycache__/
+.ipynb_checkpoints/
+.env
