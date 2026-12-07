@@ -1,18 +1,25 @@
+# Python environments
 venv/
+.venv/
+
+# Python generated files
 __pycache__/
 *.pyc
-.env
-.DS_Store
-.env
+*.pyo
+.pytest_cache/
 
-.venv/
-.DS_Store
-__pycache__/
-.ipynb_checkpoints/
+# Environment variables and credentials
 .env
+.env.*
+!.env.example
+.streamlit/secrets.toml
 
-.venv/
+# macOS
 .DS_Store
-__pycache__/
+
+# IDE and notebook settings
+.vscode/
 .ipynb_checkpoints/
-.env
+
+# Local financial data cache
+data_cache/
