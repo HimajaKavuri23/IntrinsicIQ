@@ -1,21 +1,36 @@
 """
 IntrinsicIQ - Historical Equity Accounting Resolver
-ISE 537 Final Project
 
-Resolves accounting tag differences while preserving
-historical filing dates and reporting-period consistency.
+Resolves parent-company equity across historical
+reporting periods with accounting provenance.
 """
 
+import numpy as np
 import pandas as pd
 
 from src.data.historical_fundamentals import (
-    fetch_company_facts,
     extract_financial_metric,
     available_as_of,
 )
 
 
-def resolve_parent_equity(facts, as_of_date):
+TOTAL_EQUITY_TAG = (
+    "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
+)
+
+MINORITY_TAGS = [
+    "MinorityInterest",
+    "NoncontrollingInterestInConsolidatedEntity",
+]
+
+MAX_STATEMENT_AGE = 180
+
+
+def resolve_equity_candidates(facts, as_of_date):
+
+    as_of_date = pd.Timestamp(as_of_date)
+
+    candidates = []
 
     direct = available_as_of(
         extract_financial_metric(
@@ -25,41 +40,36 @@ def resolve_parent_equity(facts, as_of_date):
         as_of_date
     )
 
+    for _, row in direct.iterrows():
+
+        candidates.append({
+            "val": float(row["val"]),
+            "end": row["end"],
+            "filed": row["filed"],
+            "method": "Direct_Parent_Equity",
+            "priority": 1,
+        })
+
     total = available_as_of(
         extract_financial_metric(
             facts,
-            "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
+            TOTAL_EQUITY_TAG
         ),
         as_of_date
     )
 
-    minority = available_as_of(
-        extract_financial_metric(
-            facts,
-            "MinorityInterest"
-        ),
-        as_of_date
-    )
+    for tag in MINORITY_TAGS:
 
-    candidates = []
+        minority = available_as_of(
+            extract_financial_metric(
+                facts,
+                tag
+            ),
+            as_of_date
+        )
 
-    # Method 1: Direct parent-company equity.
-    if not direct.empty:
-
-        latest = direct.sort_values(
-            ["end", "filed"]
-        ).iloc[-1]
-
-        candidates.append({
-            "val": float(latest["val"]),
-            "end": latest["end"],
-            "filed": latest["filed"],
-            "method": "Direct_Parent_Equity"
-        })
-
-    # Method 2: Total equity minus minority interest.
-    # Require matching reporting periods and filings.
-    if not total.empty and not minority.empty:
+        if total.empty or minority.empty:
+            continue
 
         matched = total.merge(
             minority,
@@ -67,101 +77,80 @@ def resolve_parent_equity(facts, as_of_date):
             suffixes=("_total", "_minority")
         )
 
-        if not matched.empty:
-
-            latest = matched.sort_values(
-                ["end", "filed"]
-            ).iloc[-1]
+        for _, row in matched.iterrows():
 
             candidates.append({
                 "val": float(
-                    latest["val_total"]
-                    - latest["val_minority"]
+                    row["val_total"]
+                    - row["val_minority"]
                 ),
-                "end": latest["end"],
-                "filed": latest["filed"],
-                "method": "Total_Equity_Minus_NCI"
+                "end": row["end"],
+                "filed": row["filed"],
+                "method": "Total_Equity_Minus_NCI",
+                "priority": 2,
             })
 
     if not candidates:
-        return None
+        return pd.DataFrame()
 
-    # Select the most recent reporting period.
-    # Prefer direct parent equity when dates are equal.
-    candidates.sort(
-        key=lambda x: (
-            x["end"],
-            x["filed"],
-            x["method"] == "Direct_Parent_Equity"
+    records = pd.DataFrame(candidates)
+
+    records["Age_Days"] = (
+        as_of_date - records["end"]
+    ).dt.days
+
+    records = records[
+        records["Age_Days"].between(
+            0, MAX_STATEMENT_AGE
         )
+        & np.isfinite(records["val"])
+        & (records["filed"] < as_of_date)
+    ].copy()
+
+    records = (
+        records.sort_values(
+            ["end", "filed", "priority"],
+            ascending=[False, False, True]
+        )
+        .drop_duplicates(
+            subset=["end"],
+            keep="first"
+        )
+        .reset_index(drop=True)
     )
 
-    selected = candidates[-1]
+    return records
 
-    # Reject stale financial statements.
-    age = (
-        pd.Timestamp(as_of_date)
-        - selected["end"]
-    ).days
 
-    if age > 180:
+def resolve_parent_equity(
+    facts,
+    as_of_date,
+    period_end=None
+):
+
+    candidates = resolve_equity_candidates(
+        facts,
+        as_of_date
+    )
+
+    if candidates.empty:
         return None
 
-    return selected
+    if period_end is not None:
 
+        candidates = candidates[
+            candidates["end"]
+            == pd.Timestamp(period_end)
+        ]
 
-if __name__ == "__main__":
+    if candidates.empty:
+        return None
 
-    dates = [
-        "2016-01-01",
-        "2018-01-01",
-        "2020-01-01",
-        "2022-01-01",
-        "2024-01-01",
-        "2025-01-01",
-    ]
+    selected = candidates.iloc[0]
 
-    rows = []
-
-    for ticker in ["AAPL", "PG", "JNJ", "HD"]:
-
-        facts = fetch_company_facts(ticker)
-
-        for date in dates:
-
-            equity = resolve_parent_equity(
-                facts,
-                date
-            )
-
-            if equity is None:
-
-                rows.append({
-                    "Ticker": ticker,
-                    "Observation_Date": date,
-                    "Status": "Unavailable"
-                })
-
-                continue
-
-            rows.append({
-                "Ticker": ticker,
-                "Observation_Date": date,
-                "Book_Equity": equity["val"],
-                "Period_End": equity["end"],
-                "Filing_Date": equity["filed"],
-                "Method": equity["method"],
-                "Status": "Available"
-            })
-
-    df = pd.DataFrame(rows)
-
-    print("\nHISTORICAL EQUITY RESOLUTION\n")
-    print(df.to_string(index=False))
-
-    print("\nCoverage by company:")
-
-    print(
-        df.groupby(["Ticker", "Status"])
-        .size()
-    )
+    return {
+        "val": float(selected["val"]),
+        "end": selected["end"],
+        "filed": selected["filed"],
+        "method": selected["method"],
+    }
