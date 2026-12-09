@@ -77,6 +77,14 @@ def load_forecast_evaluations():
 
 def get_company_history(ticker, as_of_date):
 
+    from src.data.point_in_time import (
+        build_financial_snapshot,
+    )
+
+    from src.data.financial_panel import (
+        enrich_financial_drivers,
+    )
+
     panel = load_financial_panel()
 
     as_of_date = pd.Timestamp(as_of_date)
@@ -88,7 +96,77 @@ def get_company_history(ticker, as_of_date):
         & (panel["Equity_Filing_Date"] < as_of_date)
     ].copy()
 
-    return history.sort_values("Observation_Date")
+    if history.empty:
+        return history
+
+    history = history.sort_values("Observation_Date")
+
+    sector = history["Sector"].iloc[-1]
+
+    snapshot = build_financial_snapshot(
+        ticker,
+        as_of_date
+    )
+
+    if snapshot is None:
+        return history
+
+    snapshot["Sector"] = sector
+
+    latest = history.iloc[-1]
+
+    same_information = (
+        snapshot["Income_Period_End"]
+        == latest["Income_Period_End"]
+        and snapshot["Income_Filing_Date"]
+        == latest["Income_Filing_Date"]
+        and snapshot["Equity_Filing_Date"]
+        == latest["Equity_Filing_Date"]
+        and np.isclose(
+            snapshot["TTM_Net_Income"],
+            latest["TTM_Net_Income"]
+        )
+        and np.isclose(
+            snapshot["Book_Equity"],
+            latest["Book_Equity"]
+        )
+    )
+
+    if same_information:
+        return history
+
+    current = pd.DataFrame([snapshot])
+
+    current = enrich_financial_drivers(current)
+
+    history = pd.concat(
+        [history, current],
+        ignore_index=True
+    )
+
+    history = (
+        history.sort_values("Observation_Date")
+        .drop_duplicates(
+            "Income_Period_End",
+            keep="last"
+        )
+        .reset_index(drop=True)
+    )
+
+    assert (
+        history["Income_Filing_Date"] < as_of_date
+    ).all()
+
+    assert (
+        history["Equity_Filing_Date"] < as_of_date
+    ).all()
+
+    assert (
+        history["Observation_Date"] <= as_of_date
+    ).all()
+
+    return history
+
 
 
 # ============================================================
@@ -182,16 +260,10 @@ def generate_intelligent_forecast(
             ).sum()
         )
 
+        # Measure disagreement across all eligible models,
+        # independently of their selection weights.
         dispersion = float(
-            np.sqrt(
-                np.sum(
-                    group["Weight"]
-                    * (
-                        group["Forecast_Income"]
-                        - prediction
-                    ) ** 2
-                )
-            )
+            group["Forecast_Income"].std(ddof=0)
         )
 
         selected_model = max(
@@ -257,7 +329,9 @@ def adaptive_residual_income_valuation(
     earnings_forecasts,
     cost_of_equity,
     retention_ratio=DEFAULT_RETENTION,
-    terminal_growth=DEFAULT_TERMINAL_GROWTH
+    terminal_growth=DEFAULT_TERMINAL_GROWTH,
+    profitability_persistence=0.25,
+    transition_years=5
 ):
 
     if not np.isfinite([
@@ -351,17 +425,97 @@ def adaptive_residual_income_valuation(
 
         current_book = ending_book
 
-    terminal_income = (
+
+    # Transition from explicit earnings forecasts
+    # toward sustainable long-run profitability.
+
+    if not 0 <= profitability_persistence <= 1:
+        raise ValueError("Invalid profitability persistence.")
+
+    if not isinstance(transition_years, int) or transition_years < 1:
+        raise ValueError("Invalid transition period.")
+
+    starting_roe = (
         records[-1]["Forecast_Earnings"]
-        * (1 + terminal_growth)
+        / records[-1]["Beginning_Book_Equity"]
     )
 
-    terminal_roe = (
-        terminal_income / current_book
+    # Preserve part of the company's competitive advantage
+    # without extrapolating unusually high ROE indefinitely.
+
+    sustainable_roe = (
+        cost_of_equity
+        + profitability_persistence * (
+            starting_roe - cost_of_equity
+        )
     )
 
-    if terminal_roe <= 0:
+    sustainable_roe = max(
+        sustainable_roe,
+        terminal_growth + 0.005
+    )
+
+    if not np.isfinite(sustainable_roe):
         return None
+
+    for step in range(1, transition_years + 1):
+
+        year = forecast_years + step
+
+        transition_weight = step / transition_years
+
+        projected_roe = (
+            (1 - transition_weight) * starting_roe
+            + transition_weight * sustainable_roe
+        )
+
+        earnings = projected_roe * current_book
+
+        equity_charge = cost_of_equity * current_book
+
+        residual_income = earnings - equity_charge
+
+        discounted_ri = (
+            residual_income
+            / (1 + cost_of_equity) ** year
+        )
+
+        pv_residual_income += discounted_ri
+
+        sustainable_retention = (
+            terminal_growth / sustainable_roe
+        )
+
+        transition_retention = (
+            (1 - transition_weight) * retention_ratio
+            + transition_weight * sustainable_retention
+        )
+
+        retained_income = (
+            transition_retention * earnings
+            if earnings > 0
+            else earnings
+        )
+
+        ending_book = current_book + retained_income
+
+        if ending_book <= 0:
+            return None
+
+        records.append({
+            "Year": year,
+            "Beginning_Book_Equity": current_book,
+            "Forecast_Earnings": earnings,
+            "Equity_Charge": equity_charge,
+            "Residual_Income": residual_income,
+            "Discounted_Residual_Income": discounted_ri,
+            "Ending_Book_Equity": ending_book,
+            "Forecast_ROE": projected_roe,
+        })
+
+        current_book = ending_book
+
+    terminal_roe = sustainable_roe
 
     terminal_retention = (
         terminal_growth / terminal_roe
@@ -369,6 +523,8 @@ def adaptive_residual_income_valuation(
 
     if not 0 <= terminal_retention <= 1:
         return None
+
+    terminal_income = terminal_roe * current_book
 
     terminal_ri = (
         terminal_income
@@ -382,7 +538,8 @@ def adaptive_residual_income_valuation(
 
     pv_terminal_value = (
         terminal_value
-        / (1 + cost_of_equity) ** forecast_years
+        / (1 + cost_of_equity)
+        ** (forecast_years + transition_years)
     )
 
     intrinsic_value = (
@@ -481,6 +638,796 @@ def estimate_forecast_reliability(
 # 5. INTEGRATED VALUATION ENGINE
 # ============================================================
 
+
+@lru_cache(maxsize=128)
+def load_distribution_records(ticker):
+
+    from src.data.historical_fundamentals import (
+        fetch_company_facts,
+        extract_financial_metric,
+    )
+
+    facts = fetch_company_facts(ticker)
+
+    tags = [
+        "PaymentsOfDividends",
+        "PaymentsOfDividendsCommonStock",
+        "PaymentsForRepurchaseOfCommonStock",
+        "ProceedsFromIssuanceOfCommonStock",
+    ]
+
+    return {
+        tag: extract_financial_metric(facts, tag)
+        for tag in tags
+    }
+
+
+def estimate_company_retention(
+    ticker,
+    as_of_date,
+    fallback=DEFAULT_RETENTION
+):
+
+    as_of_date = pd.Timestamp(as_of_date)
+
+    history = get_company_history(
+        ticker, as_of_date
+    )
+
+    default = {
+        "Retention_Ratio": fallback,
+        "Retention_Source": "Default_Assumption",
+        "Retention_Observations": 0,
+    }
+
+    if history.empty:
+        return default
+
+    distributions = load_distribution_records(ticker)
+
+    def annual_records(tag):
+
+        df = distributions[tag]
+
+        if df.empty or "start" not in df.columns:
+            return pd.DataFrame()
+
+        df = df[
+            (df["filed"] < as_of_date)
+            & (df["end"] < as_of_date)
+        ].copy()
+
+        df["Duration"] = (
+            df["end"] - df["start"]
+        ).dt.days
+
+        df = df[
+            df["Duration"].between(350, 380)
+            & (df["form"] == "10-K")
+        ]
+
+        return (
+            df.sort_values("filed")
+            .drop_duplicates(
+                ["start", "end"],
+                keep="last"
+            )
+            .sort_values("end")
+        )
+
+    dividends_total = annual_records(
+        "PaymentsOfDividends"
+    )
+
+    dividends_common = annual_records(
+        "PaymentsOfDividendsCommonStock"
+    )
+
+    repurchases = annual_records(
+        "PaymentsForRepurchaseOfCommonStock"
+    )
+
+    issuance = annual_records(
+        "ProceedsFromIssuanceOfCommonStock"
+    )
+
+    def matched_value(df, period):
+
+        if df.empty:
+            return None
+
+        matched = df[df["end"] == period]
+
+        if matched.empty:
+            return None
+
+        value = float(matched.iloc[-1]["val"])
+
+        return value if np.isfinite(value) else None
+
+    periods = set()
+
+    for df in [
+        dividends_total,
+        dividends_common,
+        repurchases
+    ]:
+
+        if not df.empty:
+            periods.update(df["end"].tolist())
+
+    periods = sorted(
+        period for period in periods
+        if period >= as_of_date - pd.DateOffset(years=6)
+    )[-5:]
+
+    ratios = []
+
+    for period in periods:
+
+        income_records = history[
+            history["Income_Period_End"] == period
+        ]
+
+        if income_records.empty:
+            continue
+
+        income = float(
+            income_records.iloc[-1]["TTM_Net_Income"]
+        )
+
+        if not np.isfinite(income) or income <= 0:
+            continue
+
+        dividends = matched_value(
+            dividends_total, period
+        )
+
+        if dividends is None:
+
+            dividends = matched_value(
+                dividends_common, period
+            )
+
+        buybacks = matched_value(
+            repurchases, period
+        )
+
+        issued = matched_value(
+            issuance, period
+        )
+
+        # Require observed dividends and repurchases.
+        # Missing records are not assumed to be zero.
+
+        if dividends is None or buybacks is None:
+            continue
+
+        if dividends < 0 or buybacks < 0:
+            continue
+
+        # Missing issuance is not assumed to be zero.
+        # Use gross distributions when issuance is absent.
+
+        net_distributions = dividends + buybacks
+
+        if issued is not None and issued >= 0:
+            net_distributions -= issued
+
+        retention = (
+            1 - net_distributions / income
+        )
+
+        if np.isfinite(retention):
+            ratios.append(retention)
+
+    if len(ratios) < 2:
+        return default
+
+    raw_retention = float(np.median(ratios))
+
+    return {
+        "Retention_Ratio": float(
+            np.clip(raw_retention, 0, 1)
+        ),
+        "Retention_Source": "Historical_Distributions",
+        "Retention_Observations": len(ratios),
+        "Raw_Retention_Ratio": raw_retention,
+    }
+
+
+
+def estimate_earnings_uncertainty(
+    ticker,
+    sector,
+    as_of_date,
+    forecasts,
+    history
+):
+
+    evaluations = load_forecast_evaluations()
+
+    as_of_date = pd.Timestamp(as_of_date)
+
+    available = evaluations[
+        (evaluations["Method"] == "Intelligent_Ensemble")
+        & (evaluations["Realization_Date"] < as_of_date)
+        & (evaluations["Actual_Filing_Date"] < as_of_date)
+        & (~evaluations["Held_Out_Company"])
+    ].copy()
+
+    history = (
+        history.sort_values("Observation_Date")
+        .drop_duplicates("Income_Period_End", keep="last")
+        .tail(20)
+    )
+
+    scale = max(
+        float(history["TTM_Net_Income"].abs().median()),
+        1.0
+    )
+
+    output = forecasts.copy()
+
+    output["Lower_Earnings"] = np.nan
+    output["Upper_Earnings"] = np.nan
+    output["Calibration_Source"] = "Insufficient_Evidence"
+    output["Calibration_Observations"] = 0
+
+    for index, row in output.iterrows():
+
+        horizon = int(row["Year"])
+
+        historical = available[
+            available["Horizon_Years"] == horizon
+        ].copy()
+
+        historical = historical[
+            np.isfinite(
+                historical["Normalized_Absolute_Error"]
+            )
+        ]
+
+        sector_history = historical[
+            historical["Sector"] == sector
+        ]
+
+        if len(sector_history) >= 50:
+
+            calibration = sector_history
+            source = "Sector"
+
+        elif len(historical) >= 30:
+
+            calibration = historical
+            source = "Global"
+
+        else:
+            continue
+
+        scores = np.sort(
+            calibration["Normalized_Absolute_Error"]
+            .to_numpy(dtype=float)
+        )
+
+        n = len(scores)
+
+        rank = int(np.ceil((n + 1) * 0.90))
+
+        if rank > n:
+            continue
+
+        radius = scores[rank - 1] * scale
+
+        prediction = float(row["Forecast_Earnings"])
+
+        output.loc[index, "Lower_Earnings"] = (
+            prediction - radius
+        )
+
+        output.loc[index, "Upper_Earnings"] = (
+            prediction + radius
+        )
+
+        output.loc[index, "Calibration_Source"] = source
+
+        output.loc[index, "Calibration_Observations"] = n
+
+    return output
+
+
+def calculate_valuation_range(
+    book_equity,
+    forecasts,
+    cost_of_equity,
+    retention_ratio,
+    terminal_growth
+):
+
+    output = {
+        "Downside_Intrinsic_Value": np.nan,
+        "Upside_Intrinsic_Value": np.nan,
+        "Valuation_Range_Width": np.nan,
+        "Valuation_Range_Status": "Insufficient_Evidence",
+    }
+
+    required = ["Lower_Earnings", "Upper_Earnings"]
+
+    if not np.isfinite(
+        forecasts[required].to_numpy(dtype=float)
+    ).all():
+        return output
+
+    values = {}
+
+    for scenario, column in [
+        ("Downside", "Lower_Earnings"),
+        ("Upside", "Upper_Earnings"),
+    ]:
+
+        scenario_forecasts = forecasts.copy()
+
+        scenario_forecasts["Forecast_Earnings"] = (
+            scenario_forecasts[column]
+        )
+
+        result = adaptive_residual_income_valuation(
+            book_equity,
+            scenario_forecasts,
+            cost_of_equity,
+            retention_ratio=retention_ratio,
+            terminal_growth=terminal_growth
+        )
+
+        if result is None:
+
+            output["Valuation_Range_Status"] = (
+                "Economically_Infeasible_Scenario"
+            )
+
+            return output
+
+        values[scenario] = result["Intrinsic_Value"]
+
+    if values["Downside"] > values["Upside"]:
+
+        output["Valuation_Range_Status"] = (
+            "Nonmonotonic_Scenarios"
+        )
+
+        return output
+
+    output.update({
+        "Downside_Intrinsic_Value": values["Downside"],
+        "Upside_Intrinsic_Value": values["Upside"],
+        "Valuation_Range_Width": (
+            values["Upside"] - values["Downside"]
+        ),
+        "Valuation_Range_Status": "Available",
+    })
+
+    return output
+
+
+
+@lru_cache(maxsize=128)
+def load_cash_flow_records(ticker):
+
+    from src.data.historical_fundamentals import (
+        fetch_company_facts,
+        extract_financial_metric,
+    )
+
+    facts = fetch_company_facts(ticker)
+
+    tags = [
+        "NetCashProvidedByUsedInOperatingActivities",
+        "PaymentsToAcquirePropertyPlantAndEquipment",
+        "PaymentsToAcquireProductiveAssets",
+    ]
+
+    return {
+        tag: extract_financial_metric(facts, tag)
+        for tag in tags
+    }
+
+
+def build_cash_flow_history(ticker, as_of_date):
+
+    from src.data.point_in_time import (
+        trailing_income_details,
+    )
+
+    as_of_date = pd.Timestamp(as_of_date)
+
+    records = load_cash_flow_records(ticker)
+
+    operating = records[
+        "NetCashProvidedByUsedInOperatingActivities"
+    ]
+
+    if operating.empty:
+        return pd.DataFrame()
+
+    dates = [
+        as_of_date - pd.DateOffset(months=3 * i)
+        for i in range(21)
+    ]
+
+    rows = []
+
+    for date in sorted(dates):
+
+        ocf = trailing_income_details(
+            operating, date
+        )
+
+        if ocf is None:
+            continue
+
+        period = ocf["Income_Period_End"]
+
+        if not 0 <= (date - period).days <= 180:
+            continue
+
+        capex = None
+        capex_tag = None
+
+        for tag in [
+            "PaymentsToAcquirePropertyPlantAndEquipment",
+            "PaymentsToAcquireProductiveAssets",
+        ]:
+
+            data = records[tag]
+
+            if data.empty:
+                continue
+
+            candidate = trailing_income_details(
+                data,
+                date,
+                period_end=period
+            )
+
+            if candidate is None:
+                continue
+
+            if candidate["Income_Period_End"] != period:
+                continue
+
+            if candidate["TTM_Net_Income"] < 0:
+                continue
+
+            capex = candidate
+            capex_tag = tag
+            break
+
+        if capex is None:
+            continue
+
+        operating_cash_flow = float(
+            ocf["TTM_Net_Income"]
+        )
+
+        capital_expenditure = float(
+            capex["TTM_Net_Income"]
+        )
+
+        free_cash_flow = (
+            operating_cash_flow - capital_expenditure
+        )
+
+        filing_date = max(
+            ocf["Income_Filing_Date"],
+            capex["Income_Filing_Date"]
+        )
+
+        if filing_date >= date:
+            continue
+
+        if not np.isfinite(free_cash_flow):
+            continue
+
+        rows.append({
+            "Observation_Date": date,
+            "Period_End": period,
+            "Filing_Date": filing_date,
+            "Operating_Cash_Flow": operating_cash_flow,
+            "Capital_Expenditure": capital_expenditure,
+            "FCFE_Proxy": free_cash_flow,
+            "Capex_Tag": capex_tag,
+        })
+
+    if not rows:
+        return pd.DataFrame()
+
+    history = pd.DataFrame(rows)
+
+    return (
+        history.sort_values("Observation_Date")
+        .drop_duplicates("Period_End", keep="last")
+        .sort_values("Period_End")
+        .reset_index(drop=True)
+    )
+
+
+def cash_flow_equity_valuation(
+    ticker,
+    as_of_date,
+    cost_of_equity,
+    terminal_growth=DEFAULT_TERMINAL_GROWTH
+):
+
+    if not np.isfinite([
+        cost_of_equity, terminal_growth
+    ]).all():
+        return None
+
+    if not 0 <= terminal_growth < cost_of_equity:
+        return None
+
+    history = build_cash_flow_history(
+        ticker, as_of_date
+    )
+
+    if len(history) < 8:
+        return None
+
+    latest = history.iloc[-1]
+
+    age = (
+        pd.Timestamp(as_of_date)
+        - latest["Period_End"]
+    ).days
+
+    if not 0 <= age <= 180:
+        return None
+
+    values = history["FCFE_Proxy"]
+
+    positive_fraction = float(
+        (values > 0).mean()
+    )
+
+    if positive_fraction < 0.75:
+        return None
+
+    current_fcf = float(values.iloc[-1])
+
+    normalized_fcf = float(
+        values.tail(12).median()
+    )
+
+    if current_fcf <= 0 or normalized_fcf <= 0:
+        return None
+
+    base_fcf = (
+        0.60 * current_fcf
+        + 0.40 * normalized_fcf
+    )
+
+    growth_rates = []
+
+    for _, row in history.iterrows():
+
+        target = (
+            row["Period_End"]
+            - pd.DateOffset(years=1)
+        )
+
+        previous = history[
+            (
+                history["Period_End"] - target
+            ).abs().dt.days <= 15
+        ]
+
+        if previous.empty:
+            continue
+
+        prior = float(
+            previous.iloc[-1]["FCFE_Proxy"]
+        )
+
+        if prior > 0:
+
+            growth_rates.append(
+                row["FCFE_Proxy"] / prior - 1
+            )
+
+    if len(growth_rates) < 4:
+        return None
+
+    initial_growth = float(
+        np.clip(
+            np.median(growth_rates),
+            -0.15,
+            0.20
+        )
+    )
+
+    def calculate_value(
+        starting_fcf,
+        growth_assumption,
+        discount_rate,
+        long_run_growth
+    ):
+
+        if discount_rate <= long_run_growth:
+            return None
+
+        cash_flow = starting_fcf
+        pv_cash_flows = 0.0
+        projections = []
+
+        for year in range(1, 6):
+
+            fade = 0.70 ** (year - 1)
+
+            growth = (
+                long_run_growth
+                + fade * (
+                    growth_assumption - long_run_growth
+                )
+            )
+
+            cash_flow *= 1 + growth
+
+            discounted = (
+                cash_flow / (1 + discount_rate) ** year
+            )
+
+            pv_cash_flows += discounted
+
+            projections.append({
+                "Year": year,
+                "Forecast_FCFE_Proxy": cash_flow,
+                "Discounted_Cash_Flow": discounted,
+            })
+
+        terminal = (
+            cash_flow * (1 + long_run_growth)
+            / (discount_rate - long_run_growth)
+        )
+
+        pv_terminal = (
+            terminal / (1 + discount_rate) ** 5
+        )
+
+        value = pv_cash_flows + pv_terminal
+
+        if not np.isfinite(value) or value <= 0:
+            return None
+
+        return {
+            "Intrinsic_Value": value,
+            "PV_Cash_Flows": pv_cash_flows,
+            "PV_Terminal_Value": pv_terminal,
+            "Forecasts": pd.DataFrame(projections),
+        }
+
+    base = calculate_value(
+        base_fcf,
+        initial_growth,
+        cost_of_equity,
+        terminal_growth
+    )
+
+    if base is None:
+        return None
+
+    # Assumption sensitivity scenarios, not calibrated
+    # statistical prediction intervals.
+
+    downside = calculate_value(
+        base_fcf * 0.80,
+        max(initial_growth - 0.05, -0.20),
+        cost_of_equity + 0.02,
+        max(terminal_growth - 0.01, 0)
+    )
+
+    upside = calculate_value(
+        base_fcf * 1.20,
+        min(initial_growth + 0.05, 0.25),
+        max(cost_of_equity - 0.01, 0.01),
+        terminal_growth
+    )
+
+    base.update({
+        "Valuation_Method": "FCFE_Proxy_DCF",
+        "Cash_Flow_Filing_Date":
+            history["Filing_Date"].max(),
+        "Cash_Flow_Period_End":
+            latest["Period_End"],
+        "Cash_Flow_Observations": len(history),
+        "Positive_Cash_Flow_Fraction":
+            positive_fraction,
+        "Base_FCFE_Proxy": base_fcf,
+        "Initial_Cash_Flow_Growth": initial_growth,
+        "Net_Borrowing_Assumption": 0.0,
+        "Cost_of_Equity": cost_of_equity,
+        "Terminal_Growth": terminal_growth,
+        "Downside_Intrinsic_Value":
+            downside["Intrinsic_Value"]
+            if downside is not None else np.nan,
+        "Upside_Intrinsic_Value":
+            upside["Intrinsic_Value"]
+            if upside is not None else np.nan,
+        "Valuation_Range_Status":
+            "Assumption_Sensitivity"
+            if downside is not None and upside is not None
+            else "Unavailable",
+    })
+
+    return base
+
+
+
+def calculate_rim_sensitivity(
+    book_equity,
+    forecasts,
+    cost_of_equity,
+    retention_ratio,
+    terminal_growth
+):
+
+    values = []
+
+    for persistence in [0.0, 0.25, 0.50, 0.75]:
+
+        for transition in [5, 10]:
+
+            for rate_change in [-0.01, 0.0, 0.02]:
+
+                for growth_change in [-0.01, 0.0, 0.01]:
+
+                    rate = cost_of_equity + rate_change
+
+                    growth = max(
+                        terminal_growth + growth_change,
+                        0.0
+                    )
+
+                    if rate <= growth + 0.01:
+                        continue
+
+                    result = adaptive_residual_income_valuation(
+                        book_equity,
+                        forecasts,
+                        rate,
+                        retention_ratio=retention_ratio,
+                        terminal_growth=growth,
+                        profitability_persistence=persistence,
+                        transition_years=transition
+                    )
+
+                    if result is not None:
+
+                        values.append(
+                            result["Intrinsic_Value"]
+                        )
+
+    if len(values) < 10:
+
+        return {
+            "Downside_Intrinsic_Value": np.nan,
+            "Upside_Intrinsic_Value": np.nan,
+            "Valuation_Range_Width": np.nan,
+            "Valuation_Range_Status": "Unavailable",
+            "Sensitivity_Observations": len(values),
+        }
+
+    lower = float(min(values))
+    upper = float(max(values))
+
+    return {
+        "Downside_Intrinsic_Value": lower,
+        "Upside_Intrinsic_Value": upper,
+        "Valuation_Range_Width": upper - lower,
+        "Valuation_Range_Status": "Assumption_Sensitivity",
+        "Sensitivity_Observations": len(values),
+    }
+
+
 def generate_adaptive_valuation(
     ticker,
     as_of_date,
@@ -488,7 +1435,7 @@ def generate_adaptive_valuation(
     benchmark_data,
     rate_data,
     equity_risk_premium=DEFAULT_ERP,
-    retention_ratio=DEFAULT_RETENTION,
+    retention_ratio=None,
     terminal_growth=DEFAULT_TERMINAL_GROWTH
 ):
 
@@ -522,6 +1469,22 @@ def generate_adaptive_valuation(
     if market is None:
         return None
 
+    if retention_ratio is None:
+
+        retention = estimate_company_retention(
+            ticker, as_of_date
+        )
+
+        retention_ratio = retention["Retention_Ratio"]
+
+    else:
+
+        retention = {
+            "Retention_Ratio": retention_ratio,
+            "Retention_Source": "User_Assumption",
+            "Retention_Observations": 0,
+        }
+
     forecasts = intelligence["Forecasts"]
 
     valuation = adaptive_residual_income_valuation(
@@ -532,8 +1495,24 @@ def generate_adaptive_valuation(
         terminal_growth=terminal_growth
     )
 
+    valuation_method = "Residual_Income"
+
     if valuation is None:
-        return None
+
+        if intelligence["Sector"] == "Financials":
+            return None
+
+        valuation = cash_flow_equity_valuation(
+            ticker,
+            as_of_date,
+            discount["Cost_of_Equity"],
+            terminal_growth
+        )
+
+        if valuation is None:
+            return None
+
+        valuation_method = "FCFE_Proxy_DCF"
 
     market_cap = float(market["Market_Cap"])
 
@@ -541,6 +1520,96 @@ def generate_adaptive_valuation(
         return None
 
     intrinsic_value = valuation["Intrinsic_Value"]
+
+    uncertainty_forecasts = estimate_earnings_uncertainty(
+        ticker,
+        intelligence["Sector"],
+        as_of_date,
+        forecasts,
+        get_company_history(ticker, as_of_date)
+    )
+
+    if valuation_method == "FCFE_Proxy_DCF":
+
+        valuation_range = {
+            key: valuation[key]
+            for key in [
+                "Downside_Intrinsic_Value",
+                "Upside_Intrinsic_Value",
+                "Valuation_Range_Status",
+            ]
+        }
+
+        valuation_range["Valuation_Range_Width"] = (
+            valuation_range["Upside_Intrinsic_Value"]
+            - valuation_range["Downside_Intrinsic_Value"]
+        )
+
+    else:
+
+        valuation_range = calculate_valuation_range(
+        intelligence["Current_Book_Equity"],
+        uncertainty_forecasts,
+        discount["Cost_of_Equity"],
+        retention_ratio,
+        terminal_growth
+    )
+
+    if valuation_range["Valuation_Range_Status"] == "Available":
+
+        lower = valuation_range["Downside_Intrinsic_Value"]
+        upper = valuation_range["Upside_Intrinsic_Value"]
+
+        if not lower <= intrinsic_value <= upper:
+
+            valuation_range["Valuation_Range_Status"] = (
+                "Base_Outside_Scenario_Range"
+            )
+
+            for key in [
+                "Downside_Intrinsic_Value",
+                "Upside_Intrinsic_Value",
+                "Valuation_Range_Width",
+            ]:
+                valuation_range[key] = np.nan
+
+
+    earnings_range_status = valuation_range[
+        "Valuation_Range_Status"
+    ]
+
+    if (
+        valuation_method == "Residual_Income"
+        and earnings_range_status != "Available"
+    ):
+
+        valuation_range = calculate_rim_sensitivity(
+            intelligence["Current_Book_Equity"],
+            forecasts,
+            discount["Cost_of_Equity"],
+            retention_ratio,
+            terminal_growth
+        )
+
+        lower = valuation_range["Downside_Intrinsic_Value"]
+        upper = valuation_range["Upside_Intrinsic_Value"]
+
+        if np.isfinite([lower, upper]).all():
+
+            lower = min(lower, intrinsic_value)
+            upper = max(upper, intrinsic_value)
+
+            valuation_range.update({
+                "Downside_Intrinsic_Value": lower,
+                "Upside_Intrinsic_Value": upper,
+                "Valuation_Range_Width": upper - lower,
+            })
+
+    valuation_range["Earnings_Scenario_Status"] = (
+        earnings_range_status
+        if valuation_method == "Residual_Income"
+        else "Not_Applicable"
+    )
 
     reliability = estimate_forecast_reliability(
         ticker,
@@ -591,6 +1660,17 @@ def generate_adaptive_valuation(
 
         "Forecast_Method": "Intelligent_Ensemble",
 
+        "Valuation_Method": valuation_method,
+
+        "Cash_Flow_Filing_Date":
+            valuation.get("Cash_Flow_Filing_Date", pd.NaT),
+
+        "Cash_Flow_Observations":
+            valuation.get("Cash_Flow_Observations", 0),
+
+        "Net_Borrowing_Assumption":
+            valuation.get("Net_Borrowing_Assumption", np.nan),
+
         "Selected_Model_1Y":
             year_one["Selected_Model"],
 
@@ -604,7 +1684,7 @@ def generate_adaptive_valuation(
             int(
                 (
                     forecasts["Selection_Source"]
-                    == "Persistence_Fallback"
+                    == "Equal_Weight_Fallback"
                 ).sum()
             ),
 
@@ -619,13 +1699,13 @@ def generate_adaptive_valuation(
             valuation["Terminal_Growth"],
 
         "Terminal_ROE":
-            valuation["Terminal_ROE"],
+            valuation.get("Terminal_ROE", np.nan),
 
         "Terminal_Retention_Ratio":
-            valuation["Terminal_Retention_Ratio"],
+            valuation.get("Terminal_Retention_Ratio", np.nan),
 
         "PV_Residual_Income":
-            valuation["PV_Residual_Income"],
+            valuation.get("PV_Residual_Income", np.nan),
 
         "PV_Terminal_Value":
             valuation["PV_Terminal_Value"],
@@ -651,6 +1731,8 @@ def generate_adaptive_valuation(
         "Risk_Free_Rate_Date":
             discount["Risk_Free_Rate_Date"],
 
+        **valuation_range,
+        **retention,
         **reliability,
     }
 

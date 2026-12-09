@@ -254,8 +254,16 @@ def select_weights(
     held_out_company=False
 ):
 
-    # Only use outcomes available before selection.
-    # Held-out companies never contribute to learning.
+    date = pd.Timestamp(date)
+    methods = list(dict.fromkeys(methods))
+
+    if not methods:
+        raise ValueError("No candidate forecasting models.")
+
+    equal_weights = pd.Series(
+        1.0 / len(methods),
+        index=methods
+    )
 
     available = evaluations[
         (evaluations["Realization_Date"] < date)
@@ -265,36 +273,19 @@ def select_weights(
         & (evaluations["Method"].isin(methods))
     ].copy()
 
-    scopes = []
-
-    if not held_out_company:
-
-        scopes.append((
-            "Company",
-            available[
-                available["Ticker"] == ticker
-            ],
-            MIN_COMPANY_CASES
-        ))
-
-    scopes.extend([
-        (
-            "Sector",
-            available[
-                available["Sector"] == sector
-            ],
-            MIN_SECTOR_CASES
-        ),
-        (
-            "Global",
-            available,
-            MIN_GLOBAL_CASES
+    available = available[
+        np.isfinite(
+            available["Normalized_Absolute_Error"]
         )
-    ])
+    ]
 
-    for source, history, minimum in scopes:
+    if available.empty:
+        return equal_weights.to_dict(), "Equal_Weight_Fallback"
 
-        # Compare models using identical historical cases.
+    def estimate_scope_weights(history, minimum):
+
+        if history.empty:
+            return None, 0
 
         keys = ["Ticker", "Forecast_Date"]
 
@@ -306,33 +297,139 @@ def select_weights(
             counts == len(methods)
         ].copy()
 
-        performance = (
-            history.groupby("Method")
-            .agg(
-                Mean_Error=(
-                    "Normalized_Absolute_Error",
-                    "mean"
-                ),
-                Cases=("SMAPE", "count")
-            )
-            .reindex(methods)
+        cases = history[keys].drop_duplicates().shape[0]
+
+        if cases < minimum:
+            return None, cases
+
+        age_years = (
+            date - history["Realization_Date"]
+        ).dt.days / 365.25
+
+        history["Recency_Weight"] = np.exp(
+            -np.log(2) * age_years / 3.0
         )
 
-        if performance["Cases"].fillna(0).min() < minimum:
-            continue
+        errors = {}
 
-        scores = 1 / performance[
-            "Mean_Error"
-        ].clip(lower=0.01)
+        for method in methods:
+
+            subset = history[
+                history["Method"] == method
+            ]
+
+            if subset.empty:
+                return None, cases
+
+            values = subset[
+                "Normalized_Absolute_Error"
+            ].to_numpy(dtype=float)
+
+            recency = subset[
+                "Recency_Weight"
+            ].to_numpy(dtype=float)
+
+            errors[method] = np.average(
+                values,
+                weights=recency
+            )
+
+        errors = pd.Series(errors)
+
+        scores = 1.0 / errors.clip(lower=0.05)
 
         weights = scores / scores.sum()
 
-        return weights.to_dict(), source
+        return weights, cases
 
-    return {
-        method: float(method == "Persistence")
-        for method in methods
-    }, "Persistence_Fallback"
+    final_weights = equal_weights.copy()
+
+    sources = []
+
+    global_weights, global_cases = estimate_scope_weights(
+        available,
+        MIN_GLOBAL_CASES
+    )
+
+    if global_weights is not None:
+
+        strength = global_cases / (global_cases + 60)
+
+        final_weights = (
+            strength * global_weights
+            + (1 - strength) * final_weights
+        )
+
+        sources.append("Global")
+
+    sector_history = available[
+        available["Sector"] == sector
+    ]
+
+    sector_weights, sector_cases = estimate_scope_weights(
+        sector_history,
+        MIN_SECTOR_CASES
+    )
+
+    if sector_weights is not None:
+
+        strength = sector_cases / (sector_cases + 30)
+
+        final_weights = (
+            strength * sector_weights
+            + (1 - strength) * final_weights
+        )
+
+        sources.append("Sector")
+
+    if not held_out_company:
+
+        company_history = available[
+            available["Ticker"] == ticker
+        ]
+
+        company_weights, company_cases = estimate_scope_weights(
+            company_history,
+            MIN_COMPANY_CASES
+        )
+
+        if company_weights is not None:
+
+            strength = company_cases / (company_cases + 8)
+
+            final_weights = (
+                strength * company_weights
+                + (1 - strength) * final_weights
+            )
+
+            sources.append("Company")
+
+    if not sources:
+        return equal_weights.to_dict(), "Equal_Weight_Fallback"
+
+    # Regularize weights toward equal weighting to
+    # reduce sensitivity to limited historical samples.
+
+    final_weights = (
+        0.90 * final_weights
+        + 0.10 * equal_weights
+    )
+
+    final_weights = final_weights.clip(lower=0)
+
+    final_weights = (
+        final_weights / final_weights.sum()
+    )
+
+    assert np.isfinite(final_weights).all()
+    assert (final_weights >= 0).all()
+    assert np.isclose(final_weights.sum(), 1.0)
+
+    return (
+        final_weights.to_dict(),
+        "+".join(sources)
+    )
+
 
 
 def evaluate_orchestration(evaluations):
@@ -447,9 +544,10 @@ def evaluate_uncertainty(results):
     rows = []
 
     ensemble = results[
-        results["Method"]
-        == "Intelligent_Ensemble"
+        results["Method"] == "Intelligent_Ensemble"
     ].copy()
+
+    nominal_coverage = 0.90
 
     for _, current in ensemble.iterrows():
 
@@ -467,72 +565,87 @@ def evaluate_uncertainty(results):
                 == current["Horizon_Years"]
             )
             & (~ensemble["Held_Out_Company"])
+        ].copy()
+
+        historical = historical[
+            np.isfinite(
+                historical["Normalized_Absolute_Error"]
+            )
         ]
 
         sector_history = historical[
-            historical["Sector"]
-            == current["Sector"]
+            historical["Sector"] == current["Sector"]
         ]
 
-        if len(sector_history) >= 30:
+        if len(sector_history) >= 50:
 
-            historical = sector_history
+            calibration = sector_history
             source = "Sector"
+
+        elif len(historical) >= 30:
+
+            calibration = historical
+            source = "Global"
 
         else:
 
-            source = "Global"
-
-        if len(historical) < 30:
             continue
 
-        radius = (
-            historical[
+        scores = np.sort(
+            calibration[
                 "Normalized_Absolute_Error"
-            ].quantile(0.90)
-            * current["Scale"]
+            ].to_numpy(dtype=float)
+        )
+
+        n = len(scores)
+
+        rank = int(
+            np.ceil(
+                (n + 1) * nominal_coverage
+            )
+        )
+
+        if rank > n:
+            continue
+
+        calibrated_quantile = scores[rank - 1]
+
+        radius = (
+            calibrated_quantile * current["Scale"]
         )
 
         lower = current["Forecast_Income"] - radius
         upper = current["Forecast_Income"] + radius
 
+        assert lower <= upper
+
         rows.append({
             "Ticker": current["Ticker"],
-
             "Sector": current["Sector"],
-
-            "Forecast_Date":
-                current["Forecast_Date"],
-
-            "Horizon_Years":
-                current["Horizon_Years"],
-
-            "Forecast_Income":
-                current["Forecast_Income"],
-
-            "Actual_Income":
-                current["Actual_Income"],
-
+            "Forecast_Date": current["Forecast_Date"],
+            "Horizon_Years": current["Horizon_Years"],
+            "Forecast_Income": current["Forecast_Income"],
+            "Actual_Income": current["Actual_Income"],
             "Lower_Bound": lower,
-
             "Upper_Bound": upper,
-
             "Covered": (
-                lower
-                <= current["Actual_Income"]
-                <= upper
+                lower <= current["Actual_Income"] <= upper
             ),
-
-            "Calibration_Observations":
-                len(historical),
-
+            "Interval_Width": upper - lower,
+            "Normalized_Interval_Width": (
+                (upper - lower) / current["Scale"]
+            ),
+            "Nominal_Coverage": nominal_coverage,
+            "Calibration_Observations": n,
             "Calibration_Source": source,
-
-            "Held_Out_Company":
-                current["Held_Out_Company"],
+            "Held_Out_Company": current["Held_Out_Company"],
+            "Temporal_Test": (
+                current["Forecast_Date"] >= DEVELOPMENT_END
+            ),
         })
 
     return pd.DataFrame(rows)
+
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ FORECAST_MODELS = [
     "Robust_Linear_Trend",
     "Cyclical_Normalization",
     "Regularized_Autoregression",
+    "Fundamental_Driver",
 ]
 
 MIN_HISTORY = 8
@@ -38,7 +39,7 @@ def prepare_history(history):
         subset=["TTM_Net_Income"]
     )
 
-    if len(history) < MIN_HISTORY:
+    if history.empty:
         return None
 
     values = history["TTM_Net_Income"].to_numpy(
@@ -66,6 +67,181 @@ def regular_quarterly_history(history):
     )
 
 
+
+def fundamental_driver_forecast(history, horizon_years):
+
+    required = [
+        "TTM_Revenue",
+        "Total_Assets",
+        "Net_Profit_Margin",
+        "ROA",
+    ]
+
+    if not all(c in history.columns for c in required):
+        return {}
+
+    if "Sector" not in history.columns:
+        return {}
+
+    sector = history["Sector"].iloc[-1]
+
+    # Financial institutions use an asset-based model.
+    # Other companies use revenue and profit margins.
+
+    if sector == "Financials":
+
+        driver_column = "Total_Assets"
+        profitability_column = "ROA"
+
+        growth_floor = -0.15
+        growth_ceiling = 0.20
+
+    else:
+
+        driver_column = "TTM_Revenue"
+        profitability_column = "Net_Profit_Margin"
+
+        growth_floor = -0.25
+        growth_ceiling = 0.50
+
+    latest = history.iloc[-1]
+
+    if not np.isfinite([
+        latest[driver_column],
+        latest[profitability_column]
+    ]).all():
+        return {}
+
+    valid = history.dropna(
+        subset=[
+            driver_column,
+            profitability_column
+        ]
+    ).copy()
+
+    valid = valid[
+        (valid[driver_column] > 0)
+        & np.isfinite(valid[driver_column])
+        & np.isfinite(valid[profitability_column])
+    ]
+
+    if len(valid) < 8:
+        return {}
+
+    if valid["Income_Period_End"].iloc[-1] != (
+        latest["Income_Period_End"]
+    ):
+        return {}
+
+    driver = float(valid[driver_column].iloc[-1])
+
+    profitability = valid[
+        profitability_column
+    ].to_numpy(dtype=float)
+
+    current_profitability = profitability[-1]
+
+    normalized_profitability = float(
+        np.median(profitability)
+    )
+
+    growth_rates = []
+
+    for _, current in valid.iterrows():
+
+        previous_date = (
+            current["Income_Period_End"]
+            - pd.DateOffset(years=1)
+        )
+
+        differences = (
+            valid["Income_Period_End"]
+            - previous_date
+        ).abs().dt.days
+
+        previous = valid[
+            (differences <= 15)
+            & (
+                valid["Income_Period_End"]
+                < current["Income_Period_End"]
+            )
+        ]
+
+        if previous.empty:
+            continue
+
+        prior = previous.iloc[-1][driver_column]
+
+        if prior > 0:
+
+            growth_rates.append(
+                current[driver_column] / prior - 1
+            )
+
+    if len(growth_rates) < 4:
+        return {}
+
+    growth_rates = np.clip(
+        growth_rates,
+        growth_floor,
+        growth_ceiling
+    )
+
+    historical_growth = float(
+        np.median(growth_rates)
+    )
+
+    recent_growth = float(
+        np.median(growth_rates[-4:])
+    )
+
+    stability = 1 / (
+        1 + 4 * np.std(growth_rates)
+    )
+
+    initial_growth = (
+        stability * recent_growth
+        + (1 - stability) * historical_growth
+    )
+
+    sustainable_growth = 0.025
+
+    predictions = {}
+
+    for year in range(1, horizon_years + 1):
+
+        fade = 0.70 ** (year - 1)
+
+        growth = (
+            sustainable_growth
+            + fade * (
+                initial_growth - sustainable_growth
+            )
+        )
+
+        driver *= 1 + growth
+
+        profitability_weight = 0.80 ** year
+
+        expected_profitability = (
+            profitability_weight * current_profitability
+            + (1 - profitability_weight)
+            * normalized_profitability
+        )
+
+        predicted_income = (
+            driver * expected_profitability
+        )
+
+        if np.isfinite(predicted_income):
+
+            predictions[year] = float(
+                predicted_income
+            )
+
+    return predictions
+
+
 def generate_forecasts(history, horizon_years=5):
 
     history = prepare_history(history)
@@ -76,7 +252,33 @@ def generate_forecasts(history, horizon_years=5):
     if horizon_years < 1:
         raise ValueError("Invalid forecast horizon.")
 
+    if len(history) < MIN_HISTORY:
+
+        current = float(
+            history["TTM_Net_Income"].iloc[-1]
+        )
+
+        if not np.isfinite(current):
+            return pd.DataFrame()
+
+        return pd.DataFrame([
+            {
+                "Method": "Persistence",
+                "Horizon_Years": year,
+                "Forecast_Income": current,
+                "Starting_Income": current,
+                "History_Observations": len(history),
+                "Regular_Quarterly_History": False,
+            }
+            for year in range(1, horizon_years + 1)
+        ])
+
     history = history.tail(20)
+
+    fundamental_predictions = fundamental_driver_forecast(
+        history,
+        horizon_years
+    )
 
     earnings = history["TTM_Net_Income"].to_numpy(
         dtype=float
@@ -311,6 +513,12 @@ def generate_forecasts(history, horizon_years=5):
             predictions[
                 "Regularized_Autoregression"
             ] = ar_predictions[year]
+
+        if year in fundamental_predictions:
+
+            predictions["Fundamental_Driver"] = (
+                fundamental_predictions[year]
+            )
 
         for method, prediction in predictions.items():
 
