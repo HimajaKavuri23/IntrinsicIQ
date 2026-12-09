@@ -19,6 +19,9 @@ import numpy as np
 import pandas as pd
 
 from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LinearRegression
+from src.evaluation.refined_prediction import Winsorizer
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import Lasso, LogisticRegression
 from sklearn.exceptions import ConvergenceWarning
@@ -67,6 +70,10 @@ FEATURE_SETS = {
 
     "IntrinsicIQ_V2":
         FUNDAMENTAL_OLS_FEATURES + V2_FEATURES,
+
+    "Adaptive_Gap_Only":
+        FUNDAMENTAL_OLS_FEATURES
+        + ["Adaptive_Valuation_Gap"],
 }
 
 
@@ -94,8 +101,7 @@ def prepare_prices(market_data):
 
 
 def calculate_relative_target(
-    stock_prices,
-    benchmark_prices,
+    aligned,
     observation_date,
     horizon
 ):
@@ -111,15 +117,6 @@ def calculate_relative_target(
 
     # Require identical stock and benchmark
     # trading dates.
-
-    aligned = pd.concat(
-        [
-            stock_prices.rename("Stock"),
-            benchmark_prices.rename("Benchmark"),
-        ],
-        axis=1,
-        join="inner"
-    ).dropna().sort_index()
 
     entry = aligned.loc[
         aligned.index >= observation_date
@@ -207,13 +204,21 @@ def build_enhanced_dataset():
             )
         )
 
+        aligned = pd.concat(
+            [
+                stock.rename("Stock"),
+                benchmark.rename("Benchmark"),
+            ],
+            axis=1,
+            join="inner"
+        ).dropna().sort_index()
+
         for _, row in company.iterrows():
 
             for horizon in HORIZONS:
 
                 target = calculate_relative_target(
-                    stock,
-                    benchmark,
+                    aligned,
                     row["Observation_Date"],
                     horizon
                 )
@@ -285,9 +290,12 @@ def validate_dataset(dataset):
         for feature in group
     ))
 
+    assert not np.isinf(
+        dataset[features].to_numpy(dtype=float)
+    ).any()
+
     assert np.isfinite(
-        dataset[features + [TARGET]]
-        .to_numpy(dtype=float)
+        dataset[TARGET].to_numpy(dtype=float)
     ).all()
 
     print("\nEnhanced dataset validation passed.")
@@ -300,6 +308,11 @@ def validate_dataset(dataset):
 def create_regression(alpha):
 
     return Pipeline([
+        ("imputer", SimpleImputer(
+            strategy="median",
+            keep_empty_features=True
+        )),
+        ("winsorizer", Winsorizer()),
         ("scaler", StandardScaler()),
 
         ("model", Lasso(
@@ -313,6 +326,11 @@ def create_regression(alpha):
 def create_classifier(c):
 
     return Pipeline([
+        ("imputer", SimpleImputer(
+            strategy="median",
+            keep_empty_features=True
+        )),
+        ("winsorizer", Winsorizer()),
         ("scaler", StandardScaler()),
 
         ("model", LogisticRegression(
@@ -643,6 +661,31 @@ def walk_forward(dataset):
                 )
 
                 results.append(output)
+
+                ols = Pipeline([
+                    ("imputer", SimpleImputer(
+                        strategy="median",
+                        keep_empty_features=True
+                    )),
+                    ("winsorizer", Winsorizer()),
+                    ("scaler", StandardScaler()),
+                    ("model", LinearRegression()),
+                ])
+
+                ols.fit(
+                    training[features],
+                    training[TARGET]
+                )
+
+                ols_output = output.copy()
+
+                ols_output["Model"] = name + "_OLS"
+
+                ols_output["Predicted_Excess_Return"] = (
+                    ols.predict(testing[features])
+                )
+
+                results.append(ols_output)
 
     if not results:
 
