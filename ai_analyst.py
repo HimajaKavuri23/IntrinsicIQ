@@ -8,7 +8,23 @@ from rag_retriever import get_rag_context
 
 
 def get_ai_analysis(results: dict, ticker: str = None, user_question: str = None, valuation_method: str = "DCF") -> str:
-    client = anthropic.Anthropic()
+    from pathlib import Path
+    from dotenv import dotenv_values
+    import os
+
+    config = dotenv_values(
+        Path(__file__).resolve().parent / ".env"
+    )
+
+    api_key = (
+        config.get("ANTHROPIC_API_KEY")
+        or os.getenv("ANTHROPIC_API_KEY")
+    )
+
+    if not api_key:
+        return "AI Analyst unavailable: API credentials are missing."
+
+    client = anthropic.Anthropic(api_key=api_key)
 
     # RAG retrieval
     rag_query = user_question if user_question else "key risk factors material risks business operations"
