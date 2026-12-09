@@ -23,7 +23,15 @@ from src.data.risk_free_rate import fetch_risk_free_rates
 
 from src.intelligence.adaptive_valuation import (
     generate_adaptive_valuation,
+    generate_intelligent_forecast,
+    estimate_forecast_reliability,
 )
+
+from src.data.cost_of_equity import (
+    estimate_adaptive_cost_of_equity,
+)
+
+from sklearn.impute import SimpleImputer
 
 from src.intelligence.feature_engineering import (
     MARKET_FEATURES,
@@ -39,7 +47,7 @@ OUTPUT_DIR = ROOT / "results"
 TEST_START = pd.Timestamp("2022-01-01")
 TEST_END = pd.Timestamp("2025-11-01")
 
-EXCLUDED_TICKERS = ["HD", "JNJ", "XOM"]
+EXCLUDED_TICKERS = ["XOM"]
 
 V2_FEATURES = [
     "Adaptive_Valuation_Gap",
@@ -67,10 +75,13 @@ MODEL_CONFIG = {
         LASSO_FEATURES,
 
     "M6_IntrinsicIQ_V2_LASSO":
-        FUNDAMENTAL_OLS_FEATURES + V2_FEATURES,
+        LASSO_FEATURES + V2_FEATURES + [
+            "V2_Valuation_Available",
+            "V2_Forecast_Available",
+        ],
 }
 
-ALPHA_GRID = np.logspace(-4, -1, 16)
+ALPHA_GRID = np.logspace(-6, -1, 26)
 
 
 # ============================================================
@@ -80,7 +91,7 @@ ALPHA_GRID = np.logspace(-4, -1, 16)
 def build_integrated_dataset():
 
     baseline = pd.read_csv(
-        OUTPUT_DIR / "research_dataset.csv",
+        OUTPUT_DIR / "expanded_research_dataset.csv",
         parse_dates=[
             "Observation_Date",
             "Entry_Date",
@@ -131,91 +142,148 @@ def build_integrated_dataset():
                 rates
             )
 
-            if valuation is None:
-                continue
 
-            historical_error = valuation[
-                "Historical_Forecast_SMAPE"
-            ]
-
-            if not np.isfinite(historical_error):
-                continue
-
-            market_cap = valuation["Market_Cap"]
-
-            current_income = valuation[
-                "TTM_Net_Income"
-            ]
-
-            # Normalize earnings changes by market cap.
-            # Avoid unstable percentage growth when
-            # starting earnings are close to zero.
+            intelligence = generate_intelligent_forecast(
+                ticker, date
+            )
 
             features = {
-                "Adaptive_Valuation_Gap":
-                    valuation["Valuation_Gap"],
-
-                "Adaptive_Cost_of_Equity":
-                    valuation["Cost_of_Equity"],
-
-                "Forecast_Earnings_Change_1Y":
-                    (
-                        valuation["Forecast_Earnings_1Y"]
-                        - current_income
-                    ) / market_cap,
-
-                "Forecast_Earnings_Change_5Y":
-                    (
-                        valuation["Forecast_Earnings_5Y"]
-                        - current_income
-                    ) / market_cap,
-
-                "Forecast_Disagreement_1Y":
-                    valuation["Forecast_Dispersion_1Y"]
-                    / market_cap,
-
-                "Forecast_Disagreement_5Y":
-                    valuation["Forecast_Dispersion_5Y"]
-                    / market_cap,
-
-                "Forecast_Historical_Error":
-                    historical_error / 100,
-
-                "V2_Intrinsic_Value":
-                    valuation["Intrinsic_Value"],
-
-                "V2_Income_Filing_Date":
-                    valuation["Income_Filing_Date"],
-
-                "V2_Equity_Filing_Date":
-                    valuation["Equity_Filing_Date"],
-
-                "V2_Shares_Filing_Date":
-                    valuation["Shares_Filing_Date"],
-
-                "V2_Price_Date":
-                    valuation["Price_Date"],
-
-                "V2_Beta_Window_End":
-                    valuation["Beta_Window_End"],
-
-                "V2_Risk_Free_Rate_Date":
-                    valuation["Risk_Free_Rate_Date"],
-
-                "V2_Selection_Source":
-                    valuation["Selection_Source_1Y"],
-
-                "V2_Reliability_Source":
-                    valuation["Reliability_Source"],
-
-                "V2_Fallback_Years":
-                    valuation["Persistence_Fallback_Years"],
+                feature: np.nan
+                for feature in V2_FEATURES
             }
 
-            if not np.isfinite(
-                [features[f] for f in V2_FEATURES]
-            ).all():
-                continue
+            features.update({
+                "V2_Intrinsic_Value": np.nan,
+                "V2_Income_Filing_Date": pd.NaT,
+                "V2_Equity_Filing_Date": pd.NaT,
+                "V2_Shares_Filing_Date": pd.NaT,
+                "V2_Price_Date": pd.NaT,
+                "V2_Beta_Window_End": pd.NaT,
+                "V2_Risk_Free_Rate_Date": pd.NaT,
+                "V2_Selection_Source": "Unavailable",
+                "V2_Reliability_Source": "Unavailable",
+                "V2_Fallback_Years": np.nan,
+                "V2_Valuation_Available": 0,
+                "V2_Forecast_Available": 0,
+            })
+
+            market_cap = float(row["Market_Cap"])
+
+            if intelligence is not None:
+
+                forecasts = intelligence["Forecasts"]
+
+                current_income = intelligence[
+                    "Current_TTM_Income"
+                ]
+
+                first = forecasts.iloc[0]
+                last = forecasts.iloc[-1]
+
+                reliability = estimate_forecast_reliability(
+                    ticker,
+                    intelligence["Sector"],
+                    date,
+                    intelligence["Held_Out_Company"]
+                )
+
+                features.update({
+                    "Forecast_Earnings_Change_1Y":
+                        (
+                            first["Forecast_Earnings"]
+                            - current_income
+                        ) / market_cap,
+
+                    "Forecast_Earnings_Change_5Y":
+                        (
+                            last["Forecast_Earnings"]
+                            - current_income
+                        ) / market_cap,
+
+                    "Forecast_Disagreement_1Y":
+                        first["Forecast_Dispersion"]
+                        / market_cap,
+
+                    "Forecast_Disagreement_5Y":
+                        last["Forecast_Dispersion"]
+                        / market_cap,
+
+                    "Forecast_Historical_Error":
+                        reliability[
+                            "Historical_Forecast_SMAPE"
+                        ] / 100,
+
+                    "V2_Income_Filing_Date":
+                        intelligence["Income_Filing_Date"],
+
+                    "V2_Equity_Filing_Date":
+                        intelligence["Equity_Filing_Date"],
+
+                    "V2_Selection_Source":
+                        first["Selection_Source"],
+
+                    "V2_Reliability_Source":
+                        reliability["Reliability_Source"],
+
+                    "V2_Fallback_Years":
+                        int(
+                            (
+                                forecasts["Selection_Source"]
+                                == "Equal_Weight_Fallback"
+                            ).sum()
+                        ),
+
+                    "V2_Forecast_Available": 1,
+                })
+
+            if valuation is not None:
+
+                features.update({
+                    "Adaptive_Valuation_Gap":
+                        valuation["Valuation_Gap"],
+
+                    "Adaptive_Cost_of_Equity":
+                        valuation["Cost_of_Equity"],
+
+                    "V2_Intrinsic_Value":
+                        valuation["Intrinsic_Value"],
+
+                    "V2_Shares_Filing_Date":
+                        valuation["Shares_Filing_Date"],
+
+                    "V2_Price_Date":
+                        valuation["Price_Date"],
+
+                    "V2_Beta_Window_End":
+                        valuation["Beta_Window_End"],
+
+                    "V2_Risk_Free_Rate_Date":
+                        valuation["Risk_Free_Rate_Date"],
+
+                    "V2_Valuation_Available": 1,
+                })
+
+            else:
+
+                discount = estimate_adaptive_cost_of_equity(
+                    stock,
+                    benchmark,
+                    rates,
+                    date
+                )
+
+                if discount is not None:
+
+                    features.update({
+                        "Adaptive_Cost_of_Equity":
+                            discount["Cost_of_Equity"],
+
+                        "V2_Beta_Window_End":
+                            discount["Beta_Window_End"],
+
+                        "V2_Risk_Free_Rate_Date":
+                            discount["Risk_Free_Rate_Date"],
+                    })
 
             record = row.to_dict()
             record.update(features)
@@ -272,9 +340,11 @@ def validate_dataset(dataset):
 
     for column in date_columns:
 
+        available = dataset[column].notna()
+
         assert (
-            dataset[column]
-            < dataset["Observation_Date"]
+            dataset.loc[available, column]
+            < dataset.loc[available, "Observation_Date"]
         ).all(), f"Date violation: {column}"
 
     assert (
@@ -288,10 +358,12 @@ def validate_dataset(dataset):
     ).all()
 
     required = list(set(
-        LASSO_FEATURES
-        + V2_FEATURES
-        + [TARGET]
+        LASSO_FEATURES + [TARGET]
     ))
+
+    assert not np.isinf(
+        dataset[V2_FEATURES].to_numpy(dtype=float)
+    ).any()
 
     assert np.isfinite(
         dataset[required].to_numpy(dtype=float)
@@ -324,6 +396,14 @@ def fit_model(training, name, alpha=0.001):
         )
 
     model = Pipeline([
+        (
+            "imputer",
+            SimpleImputer(
+                strategy="median",
+                add_indicator=True,
+                keep_empty_features=True
+            )
+        ),
         ("scaler", StandardScaler()),
         ("model", estimator),
     ])
