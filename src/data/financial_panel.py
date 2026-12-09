@@ -184,6 +184,150 @@ def validate_panel(panel):
     print("\nFinancial panel validation passed.")
 
 
+
+def enrich_financial_drivers(panel):
+
+    from src.data.historical_fundamentals import (
+        fetch_company_facts,
+        extract_financial_metric,
+        available_as_of,
+    )
+
+    from src.data.point_in_time import trailing_income_details
+
+    revenue_tags = [
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "Revenues",
+        "SalesRevenueNet",
+    ]
+
+    datasets = []
+
+    for ticker, company in panel.groupby("Ticker"):
+
+        print(f"Enriching financial drivers: {ticker}")
+
+        company = company.copy()
+
+        company["TTM_Revenue"] = np.nan
+        company["Total_Assets"] = np.nan
+        company["Revenue_Filing_Date"] = pd.NaT
+        company["Assets_Filing_Date"] = pd.NaT
+        company["Revenue_Tag"] = None
+
+        facts = fetch_company_facts(ticker)
+
+        revenues = {
+            tag: extract_financial_metric(facts, tag)
+            for tag in revenue_tags
+        }
+
+        assets = extract_financial_metric(
+            facts, "Assets"
+        )
+
+        for index, row in company.iterrows():
+
+            date = pd.Timestamp(row["Observation_Date"])
+            period = pd.Timestamp(row["Income_Period_End"])
+
+            # Revenue-based forecasting is not applied
+            # to financial institutions.
+
+            if row["Sector"] != "Financials":
+
+                for tag, revenue in revenues.items():
+
+                    if revenue.empty:
+                        continue
+
+                    result = trailing_income_details(
+                        revenue,
+                        date,
+                        period_end=period
+                    )
+
+                    if result is None:
+                        continue
+
+                    value = result["TTM_Net_Income"]
+
+                    if not np.isfinite(value) or value <= 0:
+                        continue
+
+                    company.loc[index, "TTM_Revenue"] = value
+
+                    company.loc[index, "Revenue_Filing_Date"] = (
+                        result["Income_Filing_Date"]
+                    )
+
+                    company.loc[index, "Revenue_Tag"] = tag
+
+                    break
+
+            available_assets = available_as_of(
+                assets, date
+            )
+
+            if not available_assets.empty:
+
+                matched = available_assets[
+                    available_assets["end"] == period
+                ]
+
+                if not matched.empty:
+
+                    selected = matched.sort_values(
+                        "filed"
+                    ).iloc[-1]
+
+                    if selected["val"] > 0:
+
+                        company.loc[index, "Total_Assets"] = (
+                            float(selected["val"])
+                        )
+
+                        company.loc[index, "Assets_Filing_Date"] = (
+                            selected["filed"]
+                        )
+
+        datasets.append(company)
+
+    enriched = pd.concat(
+        datasets, ignore_index=True
+    )
+
+    enriched["Net_Profit_Margin"] = (
+        enriched["TTM_Net_Income"]
+        / enriched["TTM_Revenue"]
+    )
+
+    enriched["ROA"] = (
+        enriched["TTM_Net_Income"]
+        / enriched["Total_Assets"]
+    )
+
+    for column in [
+        "Revenue_Filing_Date",
+        "Assets_Filing_Date"
+    ]:
+
+        valid = enriched[column].notna()
+
+        assert (
+            enriched.loc[valid, column]
+            < enriched.loc[valid, "Observation_Date"]
+        ).all(), f"Date violation: {column}"
+
+    assert not enriched.duplicated([
+        "Ticker", "Observation_Date"
+    ]).any()
+
+    return enriched.sort_values([
+        "Ticker", "Observation_Date"
+    ]).reset_index(drop=True)
+
+
 if __name__ == "__main__":
 
     OUTPUT_DIR.mkdir(
