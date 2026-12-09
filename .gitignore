@@ -23,3 +23,12 @@ __pycache__/
 
 # Local financial data cache
 data_cache/
+# Local AI development settings
+.agents/
+.claude/
+
+# Temporary research backups
+results/baseline_enhanced_prediction/
+results/baseline_forecasting/
+results/pre_fundamental_driver/
+src/evaluation/enhanced_prediction_backup.py
