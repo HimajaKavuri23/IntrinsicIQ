@@ -268,12 +268,31 @@ def chart_layout(height=320, show_legend=True):
     )
 
 
-# Sidebar 
+# Application navigation
+with st.sidebar:
+    workspace = st.radio(
+        "WORKSPACE",
+        [
+            "Predictive Intelligence & Research",
+            "Live Equity Valuation"
+        ],
+        key="intrinsiciq_workspace"
+    )
+
+if workspace == "Predictive Intelligence & Research":
+    from src.dashboard.research_dashboard import (
+        render_research_dashboard
+    )
+    render_research_dashboard()
+    st.stop()
+
+
+# Sidebar
 with st.sidebar:
     st.markdown("""
     <div style='padding: 0.5rem 0 1.5rem; border-bottom: 1px solid rgba(255,255,255,0.06); margin-bottom: 1.5rem;'>
         <div style='font-family: DM Serif Display, serif; font-size: 1.2rem; color: #E8EAF0; letter-spacing: -0.01em;'>
-            Valuation<span style='color:#2DD4BF'>Engine</span>
+            Intrinsic<span style='color:#2DD4BF'>IQ</span>
         </div>
         <div style='font-size: 0.6rem; letter-spacing: 0.1em; text-transform: uppercase; color: #6B7280; margin-top: 0.3rem;'>
             DCF · Monte Carlo · Sensitivity
